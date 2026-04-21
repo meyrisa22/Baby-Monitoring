@@ -1,0 +1,182 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClient.h>
+#include "HX711.h"
+
+// ==========================================
+// 1. KONFIGURASI WIFI & SERVER (WAJIB DIISI)
+// ==========================================
+const char* ssid = "";       // Ganti dengan nama WiFi
+const char* password = "";    // Ganti dengan password WiFi
+
+// Ganti 192.168.1.XX dengan IP Laptop/PC Anda (Cek di cmd -> ipconfig)
+String serverName = "http://192.168.125.94/baby_monitoring/dashboard.php"; 
+
+// ==========================================
+// 2. KONFIGURASI PIN (SESUAI REQUEST)
+// ==========================================
+// Load Cell (HX711)
+// DT -> D3
+// SCK -> D4
+HX711 scale; 
+const int LOADCELL_DOUT_PIN = D3;
+const int LOADCELL_SCK_PIN = D4;
+
+// Sensor Ultrasonik
+// Trig -> D1
+// Echo -> D2
+#define trigPin D1 
+#define echoPin D2 
+
+// ==========================================
+// 3. VARIABEL & KALIBRASI
+// ==========================================
+long duration;
+float berat = 0;
+int tinggi = 0;
+
+// Ganti nilai ini agar timbangan akurat (bisa pakai sketch kalibrasi terpisah dulu)
+float calibration_factor = 611000; 
+
+// Simpan jarak saat kosong (Referensi)
+float jarak_referensi_kosong = 0;
+
+unsigned long lastTime = 0;
+unsigned long timerDelay = 5000; // Kirim data setiap 5 detik
+
+// Fungsi Baca Jarak (Rata-rata 3x agar stabil)
+float getDistance() {
+  float total = 0;
+  int count = 3;
+  for(int i=0; i<count; i++) {
+    digitalWrite(trigPin, LOW); delayMicroseconds(2);
+    digitalWrite(trigPin, HIGH); delayMicroseconds(10);
+    digitalWrite(trigPin, LOW);
+    duration = pulseIn(echoPin, HIGH);
+    total += (duration / 2.0) / 29.1;
+    delay(10);
+  }
+  return total / count;
+}
+
+void setup() {
+  Serial.begin(9600);
+
+  // Setup WiFi
+  WiFi.begin(ssid, password);
+  while(WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi OK!");
+
+  // Setup Sensor Ultrasonik
+  pinMode(trigPin, OUTPUT);
+  pinMode(echoPin, INPUT);
+
+  // Setup Load Cell
+  Serial.println("Menyiapkan Timbangan...");
+  Serial.println("JANGAN TARUH BAYI DULU! SEDANG MENGUKUR BERAT DUS...");
+
+  scale.begin(LOADCELL_DOUT_PIN, LOADCELL_SCK_PIN);
+  scale.set_scale();
+  scale.tare(); // Reset timbangan ke 0 saat nyala
+
+  long zero_factor = scale.read_average(); 
+  Serial.print("Zero factor (Berat Dus): ");
+  Serial.println(zero_factor);
+  Serial.println("Sekarang boleh taruh bayi/benda.");
+
+  // --- AUTO KALIBRASI TINGGI ---
+  Serial.println("---------------------------------------");
+  Serial.println("MENGUKUR PANJANG KOTAK (JANGAN ADA BAYI)...");
+  delay(1000);
+  
+  float totalJarak = 0;
+  for(int i=0; i<20; i++) {
+    totalJarak += getDistance();
+    delay(50);
+  }
+  jarak_referensi_kosong = totalJarak / 20.0;
+  
+  Serial.print("Panjang Kotak Terdeteksi: ");
+  Serial.print(jarak_referensi_kosong);
+  Serial.println(" cm");
+  Serial.println("---------------------------------------");
+}
+
+void loop() {
+  // 1. Baca Jarak Sekarang
+  float jarak_sekarang = getDistance();
+
+  // 2. Hitung Selisih
+  // Rumus: Tinggi Bayi = Panjang Kotak - Jarak ke Kepala Bayi
+  float selisih = jarak_referensi_kosong - jarak_sekarang;
+
+  // 3. DEBUGGING (Cek di Serial Monitor)
+  // Ini untuk melihat kenapa tidak 0
+  Serial.print("Ref: "); Serial.print(jarak_referensi_kosong);
+  Serial.print(" | Baca: "); Serial.print(jarak_sekarang);
+  Serial.print(" -> Selisih: "); Serial.print(selisih);
+
+  // 4. Filter Toleransi (Deadband)
+  // Jika selisih kurang dari 5 cm, anggap 0 (Mungkin pantulan kain)
+  if (selisih < 5.0) { 
+    tinggi = 0;
+    Serial.println(" cm (Dianggap 0)");
+  } else {
+    tinggi = (int)selisih;
+    Serial.println(" cm");
+  }
+
+  // --- 5. BACA BERAT BADAN (LOAD CELL) ---
+  if (scale.is_ready()) {
+    scale.set_scale(calibration_factor);
+    float reading = scale.get_units(5); // Rata-rata 5x bacaan biar stabil
+    if (reading < 0) reading = 0.00; // Kalau minus, jadikan 0
+    berat = reading;
+  }
+
+  Serial.print("Final -> Berat: "); Serial.print(berat);
+  Serial.print(" kg | Tinggi: "); Serial.println(tinggi);
+  Serial.println("---");
+
+  // --- 4. KIRIM KE WEBSITE (SETIAP 5 DETIK) ---
+  if ((millis() - lastTime) > timerDelay) {
+    if(WiFi.status() == WL_CONNECTED){
+      sendToWebsite(berat, tinggi);
+    } else {
+      Serial.println("WiFi Putus!");
+    }
+    lastTime = millis();
+  }
+}
+
+void sendToWebsite(float beratKirim, int tinggiKirim) {
+  WiFiClient client;
+  HTTPClient http;
+
+  // Mulai koneksi
+  http.begin(client, serverName);
+  
+  // Set Header
+  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+
+  // Siapkan Data
+  String httpRequestData = "iot_data=1&berat_badan_iot=" + String(beratKirim) + "&tinggi_badan_iot=" + String(tinggiKirim);
+
+  // Kirim POST Request
+  int httpResponseCode = http.POST(httpRequestData);
+
+  // Cek Hasil
+  if (httpResponseCode > 0) {
+    Serial.print("Data Terkirim! Kode Respon: ");
+    Serial.println(httpResponseCode);
+  } else {
+    Serial.print("Gagal Kirim. Kode Error: ");
+    Serial.println(httpResponseCode);
+  }
+  
+  // Tutup koneksi
+  http.end();
+}
